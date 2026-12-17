@@ -67,6 +67,11 @@ Bernardo Dominguez developed this module for his professional supervised practic
         # Create logic instance to handle telemetry functionality
         logic = TelemetryLogic()
 
+        # Extensions installed while Telemetry was not loaded (e.g. installed together with Telemetry)
+        # were not added by onExtensionInstalled, add them now so that they follow the default permission
+        TelemetryLogic.addUnlistedExtensionsToDefaultExtensions(
+            list(slicer.app.extensionsManagerModel().installedExtensions))
+
             # Log startup event for basic statistics
         if hasattr(slicer.app, 'logUsageEvent') and slicer.app.isUsageLoggingSupported:
             slicer.app.logUsageEvent("Telemetry", "SlicerStartup")
@@ -971,42 +976,40 @@ class TelemetryLogic(ScriptedLoadableModuleLogic):
             csvfile.truncate()
 
     @staticmethod
+    def isTrueSettingValue(value):
+        """Return True if a boolean read from QSettings is true.
+
+        Booleans saved in the INI settings file are read back as the strings "true" or "false",
+        and the string "false" is truthy in Python.
+        """
+        if isinstance(value, str):
+            return value.strip().lower() == "true"
+        return bool(value)
+
+    @staticmethod
+    def getListSettingValue(settings, key):
+        """Return a list saved in QSettings as a Python list.
+
+        An empty list saved in the INI settings file is read back as None ("@Invalid()"),
+        and a list of one item may be read back as a plain string, which would make `in` a substring check.
+        """
+        value = settings.value(key)
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value] if value else []
+        return list(value)
+
+    @staticmethod
     def shouldLogUsageEvent(component):
-        # Load settings
         settings = qt.QSettings()
-        enabledExtensions = settings.value("enabledExtensions")
-        disabledExtensions = settings.value("disabledExtensions")
-        defaultExtensions = settings.value("defaultExtensions")
-        telemetryDefaultPermission = settings.value("TelemetryDefaultPermission")
-
-        if isinstance(enabledExtensions, tuple):
-            enabledExtensions = list(enabledExtensions)
-        if isinstance(disabledExtensions, tuple):
-            disabledExtensions = list(disabledExtensions)
-        if isinstance(defaultExtensions, tuple):
-            defaultExtensions = list(defaultExtensions)
-
-        # Ensure the settings are lists
-        if enabledExtensions is None:
-            enabledExtensions = []
-        if disabledExtensions is None:
-            disabledExtensions = []
-        if defaultExtensions is None:
-            defaultExtensions = []
-
-        should_log = False
-
-        # Check if the component should be logged
-        if component in enabledExtensions:
-            should_log = True
-        elif component in disabledExtensions:
-            should_log = False
-        elif component in defaultExtensions:
-            should_log = telemetryDefaultPermission
-        else:
-            should_log = False
-
-        return should_log
+        if component in TelemetryLogic.getListSettingValue(settings, "enabledExtensions"):
+            return True
+        if component in TelemetryLogic.getListSettingValue(settings, "disabledExtensions"):
+            return False
+        if component in TelemetryLogic.getListSettingValue(settings, "defaultExtensions"):
+            return TelemetryLogic.isTrueSettingValue(settings.value("TelemetryDefaultPermission"))
+        return False
 
     @staticmethod
     def logUsageEvent(component, event):
@@ -1054,10 +1057,31 @@ class TelemetryLogic(ScriptedLoadableModuleLogic):
         settings = qt.QSettings()
         telemetryDefaultPermission = settings.value("TelemetryDefaultPermission")
         print(f"Telemetry default permission: {telemetryDefaultPermission}")
-        defaultExtensions = list(settings.value("defaultExtensions", []))
-        if extensionName not in defaultExtensions:
-            defaultExtensions.append(extensionName)
-            settings.setValue("defaultExtensions", defaultExtensions)
+        TelemetryLogic.addUnlistedExtensionsToDefaultExtensions([extensionName])
+
+    @staticmethod
+    def addUnlistedExtensionsToDefaultExtensions(extensionNames):
+        """Add the extensions that are not in the enabled, disabled or default extension lists to the default list,
+        so that their usage events follow the default permission. Returns the names of the added extensions.
+
+        Extensions installed while Telemetry is not loaded, for example together with Telemetry as dependencies
+        of another extension, are not seen by onExtensionInstalled, so this is also called on startup
+        for all installed extensions.
+        """
+        settings = qt.QSettings()
+        defaultExtensions = TelemetryLogic.getListSettingValue(settings, "defaultExtensions")
+        listedExtensions = (
+            TelemetryLogic.getListSettingValue(settings, "enabledExtensions")
+            + TelemetryLogic.getListSettingValue(settings, "disabledExtensions")
+            + defaultExtensions
+        )
+        addedExtensions = []
+        for extensionName in extensionNames:
+            if extensionName not in listedExtensions and extensionName not in addedExtensions:
+                addedExtensions.append(extensionName)
+        if addedExtensions:
+            settings.setValue("defaultExtensions", defaultExtensions + addedExtensions)
+        return addedExtensions
 
 #
 # TelemetryTest
@@ -1074,6 +1098,99 @@ class TelemetryTest(ScriptedLoadableModuleTest):
         """Run as few or as many tests as needed here."""
         self.setUp()
         self.test_Telemetry1()
+        self.setUp()
+        self.test_ShouldLogUsageEventWithSettingsReadFromIniFile()
+        self.setUp()
+        self.test_AddUnlistedExtensionsToDefaultExtensions()
+
+    # Settings changed by the tests, restored at the end so that the tests can also run with the user's settings
+    PERMISSION_SETTING_KEYS = ["enabledExtensions", "disabledExtensions", "defaultExtensions", "TelemetryDefaultPermission"]
+
+    def getSettingValues(self, keys):
+        settings = qt.QSettings()
+        return {key: (settings.contains(key), settings.value(key)) for key in keys}
+
+    def restoreSettingValues(self, settingValues):
+        settings = qt.QSettings()
+        for key, (wasSaved, value) in settingValues.items():
+            if wasSaved:
+                settings.setValue(key, value)
+            else:
+                settings.remove(key)
+
+    def test_ShouldLogUsageEventWithSettingsReadFromIniFile(self):
+        """The INI settings file gives back booleans as "true"/"false" strings, empty lists as None
+        and lists of one item as a plain string: none of these may change the permission of a component.
+        """
+        settingValues = self.getSettingValues(self.PERMISSION_SETTING_KEYS)
+        try:
+            settings = qt.QSettings()
+            settings.setValue("enabledExtensions", ["EnabledExtension"])
+            settings.setValue("disabledExtensions", ["DisabledExtension"])
+            settings.setValue("defaultExtensions", ["DefaultExtension"])
+            for defaultPermission, expectedShouldLog in [("false", False), ("true", True), (False, False), (True, True)]:
+                settings.setValue("TelemetryDefaultPermission", defaultPermission)
+                self.assertIs(TelemetryLogic.shouldLogUsageEvent("DefaultExtension"), expectedShouldLog)
+                self.assertIs(TelemetryLogic.shouldLogUsageEvent("EnabledExtension"), True)
+                self.assertIs(TelemetryLogic.shouldLogUsageEvent("DisabledExtension"), False)
+                self.assertIs(TelemetryLogic.shouldLogUsageEvent("UnlistedExtension"), False)
+            # default permission never configured
+            settings.remove("TelemetryDefaultPermission")
+            self.assertIs(TelemetryLogic.shouldLogUsageEvent("DefaultExtension"), False)
+
+            # a list of one item read back as a string is not a substring check
+            settings.setValue("TelemetryDefaultPermission", "true")
+            settings.setValue("enabledExtensions", "SlicerIGT")
+            settings.setValue("defaultExtensions", None)
+            self.assertIs(TelemetryLogic.shouldLogUsageEvent("SlicerIGT"), True)
+            self.assertIs(TelemetryLogic.shouldLogUsageEvent("IGT"), False)
+
+            self.assertEqual(TelemetryLogic.getListSettingValue(settings, "defaultExtensions"), [])
+            self.assertEqual(TelemetryLogic.getListSettingValue(settings, "enabledExtensions"), ["SlicerIGT"])
+            settings.setValue("enabledExtensions", ("SlicerIGT", "Sandbox"))
+            self.assertEqual(TelemetryLogic.getListSettingValue(settings, "enabledExtensions"), ["SlicerIGT", "Sandbox"])
+            settings.setValue("enabledExtensions", "")
+            self.assertEqual(TelemetryLogic.getListSettingValue(settings, "enabledExtensions"), [])
+        finally:
+            self.restoreSettingValues(settingValues)
+
+    def test_AddUnlistedExtensionsToDefaultExtensions(self):
+        """Extensions installed while Telemetry is not loaded (e.g. together with Telemetry) must follow the default permission
+        once they are added on startup, and the extensions that already have a permission must keep it.
+        """
+        settingValues = self.getSettingValues(self.PERMISSION_SETTING_KEYS)
+        try:
+            settings = qt.QSettings()
+            settings.setValue("TelemetryDefaultPermission", "true")
+            settings.setValue("enabledExtensions", ["EnabledExtension"])
+            settings.setValue("disabledExtensions", ["DisabledExtension"])
+            # a list of one item, as it may be read back from the INI file
+            settings.setValue("defaultExtensions", "DefaultExtension")
+            self.assertIs(TelemetryLogic.shouldLogUsageEvent("InstalledWithTelemetry"), False)
+
+            addedExtensions = TelemetryLogic.addUnlistedExtensionsToDefaultExtensions([
+                "EnabledExtension", "DisabledExtension", "DefaultExtension",
+                "InstalledWithTelemetry", "InstalledWithTelemetry", "OtherExtension"])
+            self.assertEqual(addedExtensions, ["InstalledWithTelemetry", "OtherExtension"])
+            self.assertEqual(
+                TelemetryLogic.getListSettingValue(settings, "defaultExtensions"),
+                ["DefaultExtension", "InstalledWithTelemetry", "OtherExtension"])
+            self.assertEqual(TelemetryLogic.getListSettingValue(settings, "enabledExtensions"), ["EnabledExtension"])
+            self.assertEqual(TelemetryLogic.getListSettingValue(settings, "disabledExtensions"), ["DisabledExtension"])
+            self.assertIs(TelemetryLogic.shouldLogUsageEvent("InstalledWithTelemetry"), True)
+            self.assertIs(TelemetryLogic.shouldLogUsageEvent("DisabledExtension"), False)
+
+            # nothing left to add
+            self.assertEqual(TelemetryLogic.addUnlistedExtensionsToDefaultExtensions(["OtherExtension"]), [])
+
+            # empty lists read back as None
+            settings.setValue("enabledExtensions", None)
+            settings.setValue("disabledExtensions", None)
+            settings.setValue("defaultExtensions", None)
+            self.assertEqual(TelemetryLogic.addUnlistedExtensionsToDefaultExtensions(["NewExtension"]), ["NewExtension"])
+            self.assertEqual(TelemetryLogic.getListSettingValue(settings, "defaultExtensions"), ["NewExtension"])
+        finally:
+            self.restoreSettingValues(settingValues)
 
     def test_Telemetry1(self):
         """Ideally you should have several levels of tests.  At the lowest level
