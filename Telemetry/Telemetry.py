@@ -1003,6 +1003,10 @@ class TelemetryLogic(ScriptedLoadableModuleLogic):
     @staticmethod
     def shouldLogUsageEvent(component):
         settings = qt.QSettings()
+        # "No data collection" in the permission dialog stops all usage events,
+        # also of the extensions set to "Always Enable" before (their combo boxes are disabled, not cleared)
+        if settings.value("TelemetryUserResponse") == "no":
+            return False
         if component in TelemetryLogic.getListSettingValue(settings, "enabledExtensions"):
             return True
         if component in TelemetryLogic.getListSettingValue(settings, "disabledExtensions"):
@@ -1102,9 +1106,12 @@ class TelemetryTest(ScriptedLoadableModuleTest):
         self.test_ShouldLogUsageEventWithSettingsReadFromIniFile()
         self.setUp()
         self.test_AddUnlistedExtensionsToDefaultExtensions()
+        self.setUp()
+        self.test_NoDataCollectionStopsAllUsageEvents()
 
     # Settings changed by the tests, restored at the end so that the tests can also run with the user's settings
-    PERMISSION_SETTING_KEYS = ["enabledExtensions", "disabledExtensions", "defaultExtensions", "TelemetryDefaultPermission"]
+    PERMISSION_SETTING_KEYS = [
+        "enabledExtensions", "disabledExtensions", "defaultExtensions", "TelemetryDefaultPermission", "TelemetryUserResponse"]
 
     def getSettingValues(self, keys):
         settings = qt.QSettings()
@@ -1125,6 +1132,7 @@ class TelemetryTest(ScriptedLoadableModuleTest):
         settingValues = self.getSettingValues(self.PERMISSION_SETTING_KEYS)
         try:
             settings = qt.QSettings()
+            settings.setValue("TelemetryUserResponse", "yes")
             settings.setValue("enabledExtensions", ["EnabledExtension"])
             settings.setValue("disabledExtensions", ["DisabledExtension"])
             settings.setValue("defaultExtensions", ["DefaultExtension"])
@@ -1161,6 +1169,7 @@ class TelemetryTest(ScriptedLoadableModuleTest):
         settingValues = self.getSettingValues(self.PERMISSION_SETTING_KEYS)
         try:
             settings = qt.QSettings()
+            settings.setValue("TelemetryUserResponse", "yes")
             settings.setValue("TelemetryDefaultPermission", "true")
             settings.setValue("enabledExtensions", ["EnabledExtension"])
             settings.setValue("disabledExtensions", ["DisabledExtension"])
@@ -1189,6 +1198,28 @@ class TelemetryTest(ScriptedLoadableModuleTest):
             settings.setValue("defaultExtensions", None)
             self.assertEqual(TelemetryLogic.addUnlistedExtensionsToDefaultExtensions(["NewExtension"]), ["NewExtension"])
             self.assertEqual(TelemetryLogic.getListSettingValue(settings, "defaultExtensions"), ["NewExtension"])
+        finally:
+            self.restoreSettingValues(settingValues)
+
+    def test_NoDataCollectionStopsAllUsageEvents(self):
+        """"No data collection" must stop the usage events of every extension, also the ones set to "Always Enable"
+        before choosing it (the permission dialog disables their combo boxes but still saves them).
+        """
+        settingValues = self.getSettingValues(self.PERMISSION_SETTING_KEYS)
+        try:
+            settings = qt.QSettings()
+            settings.setValue("TelemetryDefaultPermission", "true")
+            settings.setValue("enabledExtensions", ["EnabledExtension"])
+            settings.setValue("disabledExtensions", ["DisabledExtension"])
+            settings.setValue("defaultExtensions", ["DefaultExtension"])
+            for userResponse, expectedShouldLog in [("no", False), ("yes", True), (None, True)]:
+                if userResponse is None:
+                    settings.remove("TelemetryUserResponse")
+                else:
+                    settings.setValue("TelemetryUserResponse", userResponse)
+                self.assertIs(TelemetryLogic.shouldLogUsageEvent("EnabledExtension"), expectedShouldLog)
+                self.assertIs(TelemetryLogic.shouldLogUsageEvent("DefaultExtension"), expectedShouldLog)
+                self.assertIs(TelemetryLogic.shouldLogUsageEvent("DisabledExtension"), False)
         finally:
             self.restoreSettingValues(settingValues)
 
