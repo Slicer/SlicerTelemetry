@@ -195,8 +195,7 @@ class TelemetryWidget(ScriptedLoadableModuleWidget):
             try:
                 if hasattr(self.ui, 'urlTextEdit'):
                     settings = qt.QSettings()
-                    stored_url = settings.value("TelemetrySendUrl", None)
-                    current_url = stored_url or TelemetryLogic().url
+                    current_url = TelemetryLogic.getTelemetrySendUrlFromSettings()
                     self.ui.urlTextEdit.setPlainText(current_url)
                     # Persist changes when user edits the field
                     def on_url_changed():
@@ -807,17 +806,33 @@ class TelemetryLogic(ScriptedLoadableModuleLogic):
             self._haveQT = False
         # Initialize default/persisted destination URL
         try:
-            settings = qt.QSettings()
-            stored_url = settings.value("TelemetrySendUrl", None)
+            self.url = TelemetryLogic.getTelemetrySendUrlFromSettings()
         except Exception:
-            stored_url = None
-        self.url = stored_url or "https://slicer-telemetry.kitware.com/telemetry"
+            self.url = TelemetryLogic.DEFAULT_TELEMETRY_SEND_URL
         self.headers = {"Content-Type": "application/json"}
         self.csv_file_path = 'telemetry_events.csv'
         self.urlsByReply = {}
 
     # Number of days to wait between telemetry uploads
     TELEMETRY_SEND_INTERVAL_DAYS = 7
+
+    DEFAULT_TELEMETRY_SEND_URL = "https://slicer-telemetry.kitware.com/telemetry"
+    # Server used before slicer-telemetry.kitware.com, it is still saved in the settings of the users who opened the module then
+    TEMPORARY_TELEMETRY_SEND_URL = "https://ber-dom.sao.dom.my.id/telemetry"
+
+    @staticmethod
+    def getTelemetrySendUrlFromSettings():
+        """Return the URL where the telemetry data is sent: the one saved in the settings or the default one.
+
+        The temporary server URL saved in the settings is replaced by the default one,
+        so that the data of the users who opened the module before the server change is sent to the new server.
+        """
+        settings = qt.QSettings()
+        storedUrl = settings.value("TelemetrySendUrl", None)
+        if storedUrl == TelemetryLogic.TEMPORARY_TELEMETRY_SEND_URL:
+            storedUrl = TelemetryLogic.DEFAULT_TELEMETRY_SEND_URL
+            settings.setValue("TelemetrySendUrl", storedUrl)
+        return storedUrl or TelemetryLogic.DEFAULT_TELEMETRY_SEND_URL
 
     def shouldPromptForTelemetryUpload(self, interval_days=None):
         """Return True if enough days have passed since last telemetry upload, or if never sent."""
@@ -1108,6 +1123,8 @@ class TelemetryTest(ScriptedLoadableModuleTest):
         self.test_AddUnlistedExtensionsToDefaultExtensions()
         self.setUp()
         self.test_NoDataCollectionStopsAllUsageEvents()
+        self.setUp()
+        self.test_TemporaryTelemetrySendUrlIsReplacedInSettings()
 
     # Settings changed by the tests, restored at the end so that the tests can also run with the user's settings
     PERMISSION_SETTING_KEYS = [
@@ -1220,6 +1237,27 @@ class TelemetryTest(ScriptedLoadableModuleTest):
                 self.assertIs(TelemetryLogic.shouldLogUsageEvent("EnabledExtension"), expectedShouldLog)
                 self.assertIs(TelemetryLogic.shouldLogUsageEvent("DefaultExtension"), expectedShouldLog)
                 self.assertIs(TelemetryLogic.shouldLogUsageEvent("DisabledExtension"), False)
+        finally:
+            self.restoreSettingValues(settingValues)
+
+    def test_TemporaryTelemetrySendUrlIsReplacedInSettings(self):
+        """The temporary server URL saved in the settings before the server change must be replaced by the default one,
+        and any other saved URL must be kept.
+        """
+        settingValues = self.getSettingValues(["TelemetrySendUrl"])
+        try:
+            settings = qt.QSettings()
+            settings.setValue("TelemetrySendUrl", "https://ber-dom.sao.dom.my.id/telemetry")
+            self.assertEqual(TelemetryLogic().url, "https://slicer-telemetry.kitware.com/telemetry")
+            self.assertEqual(settings.value("TelemetrySendUrl"), "https://slicer-telemetry.kitware.com/telemetry")
+
+            settings.setValue("TelemetrySendUrl", "https://example.org/telemetry")
+            self.assertEqual(TelemetryLogic().url, "https://example.org/telemetry")
+            self.assertEqual(settings.value("TelemetrySendUrl"), "https://example.org/telemetry")
+
+            settings.remove("TelemetrySendUrl")
+            self.assertEqual(TelemetryLogic().url, "https://slicer-telemetry.kitware.com/telemetry")
+            self.assertFalse(settings.contains("TelemetrySendUrl"))
         finally:
             self.restoreSettingValues(settingValues)
 
